@@ -91,9 +91,11 @@ InstructionTableArray parse_file(const char *file_name);
 
 /** Parse a plain or gzip-compressed trace without exiting on input errors.
  * The gzip header is detected independently of the filename.
- * Returns false for open, read, decompression or malformed command errors.
- * On success, the caller owns the tables. On failure, *result is unchanged.
- * Pass an uninitialized or empty result; existing tables are not freed.
+ *
+ * @param file_name The path to the trace.
+ * @param result Receives the caller-owned tables on success; unchanged on
+ * failure. Pass an uninitialized or empty result; existing tables are not freed.
+ * @return True on success, false on open, read, decompression or parse error.
  */
 bool try_parse_file(const char *file_name, InstructionTableArray *result);
 
