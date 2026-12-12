@@ -5,6 +5,7 @@
 , gnumake
 , perl
 , doxygen
+, zlib
 }:
 
 stdenv.mkDerivation rec {
@@ -20,13 +21,14 @@ stdenv.mkDerivation rec {
     perl
     doxygen
   ];
+  buildInputs = [ zlib ];
   
   doCheck = true;
 
   passthru.tests = {
     distcheck = stdenv.mkDerivation {
       name = "libizumi-distcheck";
-      inherit src nativeBuildInputs;
+      inherit src nativeBuildInputs buildInputs;
       
       doCheck = true;
       checkTarget = "distcheck";
@@ -34,7 +36,7 @@ stdenv.mkDerivation rec {
     
     distcheck-nodocs = stdenv.mkDerivation {
       name = "libizumi-distcheck-nodocs";
-      inherit src nativeBuildInputs;
+      inherit src nativeBuildInputs buildInputs;
       
       configureFlags = [ "--disable-doxygen-doc" ];
       doCheck = true;

@@ -9,6 +9,8 @@ AM_SILENT_RULES([yes])
 AC_PROG_CC
 AM_PROG_AR
 LT_INIT
+AC_CHECK_HEADERS([zlib.h], [], [AC_MSG_ERROR([zlib development headers are required])])
+AC_CHECK_LIB([z], [gzread], [], [AC_MSG_ERROR([zlib is required])])
 
 DX_DOXYGEN_FEATURE(ON)
 DX_DOT_FEATURE(ON)

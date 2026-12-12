@@ -77,7 +77,7 @@ void end_stage(InstructionTableArray *tables_array, uint64_t cycle, char *line);
  */
 void retire_instruction(InstructionTableArray *tables_array, uint64_t cycle, char *line);
 
-/** Parse the file and fill an InstructionTableArray with the data.
+/** Parse a plain or gzip-compressed trace and return its instruction tables.
  * File-open errors, malformed supported commands and references to instructions
  * not yet registered by I report a diagnostic and exit with status 1.
  * Numeric fields must be unsigned decimal integers within uint64_t range.
@@ -88,5 +88,13 @@ void retire_instruction(InstructionTableArray *tables_array, uint64_t cycle, cha
  * @return An InstructionTableArray with the parsed data.
  */
 InstructionTableArray parse_file(const char *file_name);
+
+/** Parse a plain or gzip-compressed trace without exiting on input errors.
+ * The gzip header is detected independently of the filename.
+ * Returns false for open, read, decompression or malformed command errors.
+ * On success, the caller owns the tables. On failure, *result is unchanged.
+ * Pass an uninitialized or empty result; existing tables are not freed.
+ */
+bool try_parse_file(const char *file_name, InstructionTableArray *result);
 
 #endif

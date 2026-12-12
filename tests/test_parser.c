@@ -1,6 +1,7 @@
 #include <inttypes.h>
 #include <unistd.h>
 #include <sys/wait.h>
+#include <zlib.h>
 #include <izumi/parser.h>
 #include "test.h"
 
@@ -305,6 +306,56 @@ static void embedded_nul(void) {
     CHECK(WIFEXITED(status) && WEXITSTATUS(status) == EXIT_FAILURE);
 }
 
+static void gzip_traces(void) {
+    char path[] = "izumi-gzip-XXXXXX";
+    int fd = mkstemp(path);
+    CHECK(fd >= 0);
+
+    char label[70000];
+    memset(label, 'x', sizeof(label));
+    gzFile gzip = gzopen(path, "wb");
+    CHECK(gzip != NULL);
+    CHECK(gzputs(gzip, "Kanata\t0004\nI\t0\t0\t0\nL\t0\t0\t") > 0);
+    CHECK(gzwrite(gzip, label, 40000) == 40000);
+    CHECK(gzclose(gzip) == Z_OK);
+
+    // Both a read buffer boundary and a gzip member boundary split this label.
+    gzip = gzopen(path, "ab");
+    CHECK(gzip != NULL);
+    CHECK(gzwrite(gzip, label + 40000, 30000) == 30000);
+    CHECK(gzputs(gzip, "\nC=\t17\nS\t0\t0\tF\nC\t5\nR\t0\t0\t0") > 0);
+    CHECK(gzclose(gzip) == Z_OK);
+
+    InstructionTableArray array;
+    CHECK(try_parse_file(path, &array));
+    InstructionTable **tables = array.tables;
+    Instruction *inst = &tables[0]->content[0];
+    CHECK(inst->finished && inst->qtty_stages == 1);
+    CHECK(inst->stages[0].cycle == 17 && inst->stages[0].duration == 5);
+    CHECK(strlen(inst->instruction) == sizeof(label));
+    CHECK(memcmp(inst->instruction, label, sizeof(label)) == 0);
+
+    // Corrupt the CRC in the last member, after a valid first member.
+    off_t size = lseek(fd, 0, SEEK_END);
+    unsigned char crc;
+    CHECK(size > 8 && pread(fd, &crc, 1, size - 8) == 1);
+    unsigned char corrupt = crc ^ 1;
+    CHECK(pwrite(fd, &corrupt, 1, size - 8) == 1);
+    CHECK(!try_parse_file(path, &array) && array.tables == tables);
+    CHECK(pwrite(fd, &crc, 1, size - 8) == 1);
+    CHECK(ftruncate(fd, size - 1) == 0);
+    CHECK(!try_parse_file(path, &array) && array.tables == tables);
+    CHECK(close(fd) == 0);
+
+    gzip = gzopen(path, "wb");
+    CHECK(gzip != NULL);
+    CHECK(gzputs(gzip, "Kanata\t0004\nI\t0\t0\t0\nC\tbroken\n") > 0);
+    CHECK(gzclose(gzip) == Z_OK);
+    CHECK(!try_parse_file(path, &array) && array.tables == tables);
+    CHECK(unlink(path) == 0);
+    free_InstructionTableArray(&array);
+}
+
 int main(void) {
     RUN(integer_lengths);
     RUN(cycle_commands);
@@ -320,5 +371,6 @@ int main(void) {
     RUN(rejected_inputs);
     RUN(decreasing_stage_cycles);
     RUN(embedded_nul);
+    RUN(gzip_traces);
     return EXIT_SUCCESS;
 }

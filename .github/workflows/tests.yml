@@ -14,7 +14,7 @@ jobs:
         sanitizers: ["no", "yes"]
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y autoconf automake libtool
+      - run: sudo apt-get update && sudo apt-get install -y autoconf automake libtool zlib1g-dev
       - run: autoreconf --install
       - run: mkdir build
       - name: Configure

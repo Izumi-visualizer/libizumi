@@ -54,6 +54,11 @@ pipeline stages for empty instructions.
 - `make` (build only)
 - `autotools` (build from source only, not needed in distribution packages)
 - `doxygen` (optional, for generating documentation)
+- `zlib` (development headers and library when building)
+
+The parser reads plain and gzip-compressed traces directly, detecting gzip by
+its header. `try_parse_file` returns an error without publishing partial
+instruction tables if the stream cannot be read or parsed.
 
 ## Building (and installing)
 

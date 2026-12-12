@@ -24,6 +24,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/types.h>
+#include <zlib.h>
 
 #include <izumi/parser.h>
 
@@ -39,37 +40,35 @@ static const char *arguments(const char *line, const char *command) {
     size_t length = strlen(command);
     if (strncmp(line, command, length) != 0 ||
         (line[length] != '\t' && line[length] != ' '))
-        invalid_command();
+        return NULL;
     return line + length;
 }
 
 static uint64_t number(const char **cursor) {
     const char *start = *cursor;
+    if (start == NULL) return 0;
     while (*start == '\t' || *start == ' ') ++start;
-    if (!isdigit((unsigned char)*start)) invalid_command();
+    *cursor = NULL;
+    if (!isdigit((unsigned char)*start)) return 0;
     errno = 0;
     char *end;
     uintmax_t value = strtoumax(start, &end, 10);
     if (errno == ERANGE || value > UINT64_MAX ||
         (*end != '\0' && !strchr(" \t\r\n", *end)))
-        invalid_command();
+        return 0;
     *cursor = end;
     return (uint64_t)value;
 }
 
-static void end_command(const char *cursor) {
-    if (cursor[strspn(cursor, " \t\r\n")] != '\0') invalid_command();
+static bool end_command(const char *cursor) {
+    return cursor != NULL && cursor[strspn(cursor, " \t\r\n")] == '\0';
 }
 
-static char *stage_text(const char *cursor) {
-    if (*cursor != '\t' && *cursor != ' ') invalid_command();
+static const char *stage_text(const char *cursor, size_t *length) {
+    if (cursor == NULL || (*cursor != '\t' && *cursor != ' ')) return NULL;
     cursor += strspn(cursor, " \t");
-    size_t length = strcspn(cursor, "\r\n");
-    if (length == 0) invalid_command();
-    char *text = izumi_malloc(length + 1);
-    memcpy(text, cursor, length);
-    text[length] = '\0';
-    return text;
+    *length = strcspn(cursor, "\r\n");
+    return *length == 0 ? NULL : cursor;
 }
 
 int integer_length(u_int64_t number) {
@@ -83,27 +82,28 @@ int integer_length(u_int64_t number) {
     return length;
 }
 
-void cycle_set(uint64_t *cycle, char *line) {
+static bool parse_cycle_set(uint64_t *cycle, const char *line) {
     const char *cursor = arguments(line, "C=");
     uint64_t new_cycle = number(&cursor);
-    end_command(cursor);
+    if (!end_command(cursor)) return false;
     *cycle = new_cycle;
+    return true;
 }
 
-void cycle_increment(u_int64_t *cycle, char *line) {
+static bool parse_cycle_increment(uint64_t *cycle, const char *line) {
     const char *cursor = arguments(line, "C");
     uint64_t qtty_cycles = number(&cursor);
-    end_command(cursor);
-    if (qtty_cycles > UINT64_MAX - *cycle) invalid_command();
+    if (!end_command(cursor) || qtty_cycles > UINT64_MAX - *cycle) return false;
     *cycle += qtty_cycles;
+    return true;
 }
 
-void new_instruction(InstructionTableArray *tables_array, char *line) {
+static bool parse_instruction(InstructionTableArray *tables_array, const char *line) {
     const char *cursor = arguments(line, "I");
     uint64_t id_file = number(&cursor);
     (void)number(&cursor); // Simulator ID.
     (void)number(&cursor); // Thread ID.
-    end_command(cursor);
+    if (!end_command(cursor)) return false;
 
     // Create a new instruction. Sparse core IDs can skip several tables or
     // arrive out of order; get_instruction() grows the array safely.
@@ -114,33 +114,32 @@ void new_instruction(InstructionTableArray *tables_array, char *line) {
     if (instr->valid)
         free_Instruction(instr);
     *instr = instr_new;
+    return true;
 }
 
 static Instruction *existing_instruction(InstructionTableArray *array, uint64_t id) {
     if (array->tables == NULL || id/256 >= array->qtty_tables ||
         array->tables[id/256] == NULL ||
-        !array->tables[id/256]->content[id%256].valid) {
-        fprintf(stderr, "Error: Unknown instruction ID %" PRIu64 "\n", id);
-        exit(1);
-    }
+        !array->tables[id/256]->content[id%256].valid)
+        return NULL;
     return &array->tables[id/256]->content[id%256];
 }
 
-void line_of_data(InstructionTableArray *tables_array, char *line) {
+static bool parse_label(InstructionTableArray *tables_array, const char *line) {
     const uint8_t LABEL_TYPE_SIDEBAR = 0;
 
     const char *cursor = arguments(line, "L");
     uint64_t id = number(&cursor);
     uint64_t type = number(&cursor);
-    if (type > UINT32_MAX) invalid_command();
-    if (*cursor != '\t' && *cursor != ' ') invalid_command();
+    if (cursor == NULL || type > UINT32_MAX || (*cursor != '\t' && *cursor != ' '))
+        return false;
 
     // We can only handle sidebar labels, so we skip other types
-    if (type != LABEL_TYPE_SIDEBAR) return;
+    if (type != LABEL_TYPE_SIDEBAR) return true;
 
     // Get instruction and label pointers
     Instruction *instruct = existing_instruction(tables_array, id);
-    if (instruct->finished) invalid_command();
+    if (instruct == NULL || instruct->finished) return false;
     const char *label = cursor + 1;
 
     // Optimistically parse as a commit log entry
@@ -167,28 +166,32 @@ void line_of_data(InstructionTableArray *tables_array, char *line) {
     if (len > 0 && disassembly[len - 1] == '\n') --len;
     if (len > 0 && disassembly[len - 1] == '\r') --len;
     size_t old_len = instruct->instruction ? strlen(instruct->instruction) : 0;
-    if (len >= SIZE_MAX - old_len) invalid_command();
+    if (len >= SIZE_MAX - old_len) return false;
     instruct->instruction = izumi_realloc(instruct->instruction, old_len + len + 1);
     memcpy(instruct->instruction + old_len, disassembly, len);
     instruct->instruction[old_len + len] = '\0';
+    return true;
 }
 
-void new_stage(InstructionTableArray *tables_array, u_int64_t cycle, char *line) {
+static bool parse_stage(InstructionTableArray *tables_array, uint64_t cycle,
+                        const char *line) {
     const char *cursor = arguments(line, "S");
     uint64_t instr_id = number(&cursor);
     uint64_t stage_id = number(&cursor);
-    char *stage_name = stage_text(cursor);
+    size_t name_length;
+    const char *stage_name = stage_text(cursor, &name_length);
+    if (stage_name == NULL) return false;
 
     // Get the instruction
     Instruction *instr = existing_instruction(tables_array, instr_id);
-    if (instr->finished) invalid_command();
+    if (instr == NULL || instr->finished) return false;
 
     // A new stage implicitly ends the previous stage on this lane only.
     // Stages on other lanes continue independently (e.g. pipeline + stalls).
     for (uint64_t i = 0; i < instr->qtty_stages; ++i) {
         Stage *previous = &instr->stages[i];
         if (previous->open && previous->lane == stage_id) {
-            if (cycle < previous->cycle) invalid_command();
+            if (cycle < previous->cycle) return false;
             previous->duration = cycle - previous->cycle;
             previous->open = false;
         }
@@ -196,30 +199,36 @@ void new_stage(InstructionTableArray *tables_array, u_int64_t cycle, char *line)
 
     // Resize the stages array if necessary
     if (instr->qtty_stages % 10 == 0) {
-        if (instr->qtty_stages > SIZE_MAX / sizeof(Stage) - 10) invalid_command();
+        if (instr->qtty_stages > SIZE_MAX / sizeof(Stage) - 10) return false;
         instr->stages = izumi_realloc(instr->stages, (instr->qtty_stages + 10) * sizeof(Stage));
     }
 
     Stage *stage = &instr->stages[instr->qtty_stages];
     instr->qtty_stages++;
 
-    stage->name = stage_name;
+    stage->name = izumi_malloc(name_length + 1);
+    memcpy(stage->name, stage_name, name_length);
+    stage->name[name_length] = '\0';
     stage->cycle = cycle;
     stage->lane = stage_id;
     stage->source = 0;
     stage->open = true;
     stage ->duration = 0;
+    return true;
 }
 
-void end_stage(InstructionTableArray *tables_array, u_int64_t cycle, char *line) {
+static bool parse_stage_end(InstructionTableArray *tables_array, uint64_t cycle,
+                            const char *line) {
     const char *cursor = arguments(line, "E");
     uint64_t instr_id = number(&cursor);
     uint64_t stage_id = number(&cursor);
-    char *stage_name = stage_text(cursor);
+    size_t name_length;
+    const char *stage_name = stage_text(cursor, &name_length);
+    if (stage_name == NULL) return false;
 
     // Get the instruction
     Instruction *instr = existing_instruction(tables_array, instr_id);
-    if (instr->finished) invalid_command();
+    if (instr == NULL || instr->finished) return false;
 
     // E refers to a stage on this exact lane. Never close a same-named stage
     // on a different lane, or modify a stage that was explicitly closed.
@@ -228,32 +237,34 @@ void end_stage(InstructionTableArray *tables_array, u_int64_t cycle, char *line)
     for (uint64_t i = instr->qtty_stages; i > 0; i--) {
         Stage *candidate = &instr->stages[i - 1];
         if (candidate->open && candidate->lane == stage_id &&
-            strcmp(candidate->name, stage_name) == 0) {
+            strlen(candidate->name) == name_length &&
+            memcmp(candidate->name, stage_name, name_length) == 0) {
             stage = candidate;
             break;
         }
     }
 
     if (stage != NULL) {
-        if (cycle < stage->cycle) invalid_command();
+        if (cycle < stage->cycle) return false;
         stage->duration = cycle - stage->cycle;
         stage->open = false;
     }
 
-    free(stage_name);
+    return true;
 }
 
-void retire_instruction(InstructionTableArray *tables_array, u_int64_t cycle, char *line) {
+static bool parse_retirement(InstructionTableArray *tables_array, uint64_t cycle,
+                             const char *line) {
     const char *cursor = arguments(line, "R");
     uint64_t instr_id = number(&cursor);
     (void)number(&cursor); // Retirement ID.
     uint64_t type = number(&cursor);
-    end_command(cursor);
-    if (type > 1) invalid_command();
+    if (!end_command(cursor) || type > 1) return false;
 
 
     // Get the instruction
     Instruction *instr = existing_instruction(tables_array, instr_id);
+    if (instr == NULL) return false;
 
     if (!instr->finished) {
         // Retirement/flush ends every still-open lane. Explicit E boundaries
@@ -261,7 +272,7 @@ void retire_instruction(InstructionTableArray *tables_array, u_int64_t cycle, ch
         for (uint64_t i = 0; i < instr->qtty_stages; ++i) {
             Stage *stage = &instr->stages[i];
             if (stage->open) {
-                if (cycle < stage->cycle) invalid_command();
+                if (cycle < stage->cycle) return false;
                 stage->duration = cycle - stage->cycle;
                 stage->open = false;
             }
@@ -269,76 +280,123 @@ void retire_instruction(InstructionTableArray *tables_array, u_int64_t cycle, ch
         instr->finished = true;
         instr->flushed = (type == 1);
     }
+    return true;
 }
 
+void cycle_set(uint64_t *cycle, char *line) {
+    if (!parse_cycle_set(cycle, line)) invalid_command();
+}
 
-InstructionTableArray parse_file(const char *file_name) {
-    FILE *file = fopen(file_name, "r");
+void cycle_increment(uint64_t *cycle, char *line) {
+    if (!parse_cycle_increment(cycle, line)) invalid_command();
+}
 
-    if (file == NULL) {
-        fprintf(stderr, "Error: Could not open file %s\n", file_name);
-        exit(1);
+void new_instruction(InstructionTableArray *array, char *line) {
+    if (!parse_instruction(array, line)) invalid_command();
+}
+
+void line_of_data(InstructionTableArray *array, char *line) {
+    if (!parse_label(array, line)) invalid_command();
+}
+
+void new_stage(InstructionTableArray *array, uint64_t cycle, char *line) {
+    if (!parse_stage(array, cycle, line)) invalid_command();
+}
+
+void end_stage(InstructionTableArray *array, uint64_t cycle, char *line) {
+    if (!parse_stage_end(array, cycle, line)) invalid_command();
+}
+
+void retire_instruction(InstructionTableArray *array, uint64_t cycle, char *line) {
+    if (!parse_retirement(array, cycle, line)) invalid_command();
+}
+
+static bool parse_line(InstructionTableArray *array, uint64_t *cycle,
+                       const char *line, size_t length) {
+    if (memchr(line, '\0', length) != NULL) return false;
+    if (strspn(line, " \t\r\n") == length) return true;
+    if (length < 2) return false;
+
+    switch (line[0]) {
+        case 'C':
+            if (line[1] == '=') {
+                uint64_t previous = *cycle;
+                return parse_cycle_set(cycle, line) && *cycle >= previous;
+            }
+            return parse_cycle_increment(cycle, line);
+        case 'I': return parse_instruction(array, line);
+        case 'L': return parse_label(array, line);
+        case 'S': return parse_stage(array, *cycle, line);
+        case 'E': return parse_stage_end(array, *cycle, line);
+        case 'R': return parse_retirement(array, *cycle, line);
+        default: return true;
     }
+}
 
+bool try_parse_file(const char *file_name, InstructionTableArray *result) {
+    // zlib detects gzip from the header and passes plain input through.
+    gzFile file = gzopen(file_name, "rb");
+    if (file == NULL) return false;
+
+    InstructionTableArray array;
+    init_InstructionTableArray(&array);
+    uint64_t cycle = 0;
+    char buffer[32768];
     char *line = NULL;
-    size_t len = 0;
-    ssize_t read;
+    size_t length = 0, capacity = 0;
+    int bytes;
+    bool ok = true;
 
-    // Initialization of the tables array
-    InstructionTableArray tables_array;
-
-    init_InstructionTableArray(&tables_array);
-
-    u_int64_t cycle = 0;
-
-    // Parse the file
-    while ((read = getline(&line, &len, file)) != -1) {
-        char command;
-        char command_ext;
-
-        if (memchr(line, '\0', (size_t)read) != NULL) invalid_command();
-
-        if (strspn(line, " \t\r\n") == (size_t)read)
-            continue;
-
-        if (sscanf(line, "%c%c", &command, &command_ext) != 2) {
-            fprintf(stderr, "Error: Could not read command\n");
-            exit(1);
-        }
-
-        switch (command) {
-            case 'C':
-                if (command_ext == '=') {
-                    uint64_t previous = cycle;
-                    cycle_set(&cycle, line);
-                    if (cycle < previous) invalid_command();
-                }
-                else cycle_increment(&cycle, line);
+    while (ok && (bytes = gzread(file, buffer, sizeof(buffer))) > 0) {
+        const char *end = buffer + bytes;
+        for (const char *start = buffer; ok && start < end;) {
+            const char *newline = memchr(start, '\n', end - start);
+            const char *next = newline != NULL ? newline + 1 : end;
+            size_t chunk = next - start;
+            if (chunk >= SIZE_MAX - length) {
+                ok = false;
                 break;
-            case 'I':
-                new_instruction(&tables_array, line);
-                break;
-            case 'L':
-                line_of_data(&tables_array, line);
-                break;
-            case 'S':
-                new_stage(&tables_array, cycle, line);
-                break;
-            case 'E':
-                end_stage(&tables_array, cycle, line);
-                break;
-            case 'R':
-                retire_instruction(&tables_array, cycle, line);
-                break;
-            default:
-                break;
+            }
+            size_t needed = length + chunk + 1;
+            if (needed > capacity) {
+                size_t doubled = capacity > SIZE_MAX/2 ? SIZE_MAX : 2*capacity;
+                capacity = needed > doubled ? needed : doubled;
+                line = izumi_realloc(line, capacity);
+            }
+            memcpy(line + length, start, chunk);
+            length += chunk;
+            if (newline != NULL) {
+                line[length] = '\0';
+                ok = parse_line(&array, &cycle, line, length);
+                length = 0;
+            }
+            start = next;
         }
     }
 
-    fclose(file);
+    int error;
+    gzerror(file, &error);
+    int close_status = gzclose(file);
+    ok = ok && error == Z_OK && close_status == Z_OK;
+    if (ok && length != 0) {
+        line[length] = '\0';
+        ok = parse_line(&array, &cycle, line, length);
+    }
 
     free(line);
-    line = NULL;
+    if (!ok) {
+        free_InstructionTableArray(&array);
+        return false;
+    }
+    *result = array;
+    return true;
+}
 
-    return tables_array;
+InstructionTableArray parse_file(const char *file_name) {
+    InstructionTableArray array;
+    if (!try_parse_file(file_name, &array)) {
+        fprintf(stderr, "Error: Could not read instruction trace %s\n", file_name);
+        exit(EXIT_FAILURE);
+    }
+    return array;
 }
